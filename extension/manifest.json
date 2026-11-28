@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini Auto-Listen & Playback Controls",
+  "version": "1.0.0",
+  "description": "Automatically reads Gemini web responses aloud and adds floating Pause/Resume and Stop controls.",
+  "permissions": [],
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
