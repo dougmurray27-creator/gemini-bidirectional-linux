@@ -1,10 +1,10 @@
 (() => {
-  const VERSION = "9.5";
+  const VERSION = "9.7";
   if (window.__geminiAutoListenLoaded === VERSION) return;
   window.__geminiAutoListenLoaded = VERSION;
 
   const BRIDGE_URL = "http://127.0.0.1:8765";
-  const STORAGE_KEY = "gemini_auto_listen_state_v95";
+  const STORAGE_KEY = "gemini_auto_listen_state_v97";
 
   const defaultState = {
     autoListen: true,
@@ -30,7 +30,6 @@
 
   let wasGenerating = false;
   let lastSpokenHash = "";
-  let lastExecHash = "";
   let lastVoiceInputText = "";
   let bridgeOnline = false;
   let pendingExecCommand = null;
@@ -55,6 +54,64 @@
     }).formatToParts(now);
     const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
     return `${map.year}-${map.month}-${map.day} ${map.hour}:${map.minute}:${map.second} PST`;
+  }
+
+  // --- Robust Click (Pointer + Mouse + Native Click for Angular/Material buttons) ---
+  function humanClick(el) {
+    if (!el) return false;
+    try {
+      const rect = el.getBoundingClientRect();
+      const opts = {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2
+      };
+      el.dispatchEvent(new PointerEvent("pointerdown", opts));
+      el.dispatchEvent(new MouseEvent("mousedown", opts));
+      el.dispatchEvent(new PointerEvent("pointerup", opts));
+      el.dispatchEvent(new MouseEvent("mouseup", opts));
+      el.click();
+      return true;
+    } catch (_) {
+      try {
+        el.click();
+        return true;
+      } catch (__) {
+        return false;
+      }
+    }
+  }
+
+  // --- Deep DOM + ShadowRoot Walker ---
+  function queryAllDeep(root, predicate, acc = []) {
+    if (!root) return acc;
+    const stack = [root];
+    const visited = new Set();
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node || visited.has(node)) continue;
+      visited.add(node);
+
+      if (
+        node.nodeType === Node.ELEMENT_NODE ||
+        node.nodeType === Node.DOCUMENT_NODE ||
+        node.nodeType === Node.DOCUMENT_FRAGMENT_NODE
+      ) {
+        if (node.nodeType === Node.ELEMENT_NODE && predicate(node)) {
+          acc.push(node);
+        }
+        if (node.shadowRoot) {
+          stack.push(node.shadowRoot);
+        }
+        const children = node.children || node.childNodes || [];
+        for (let i = children.length - 1; i >= 0; i--) {
+          stack.push(children[i]);
+        }
+      }
+    }
+    return acc;
   }
 
   // --- Draggable Floating Control Bar ---
@@ -172,6 +229,10 @@
 
     pauseBtn.onclick = (e) => {
       e.stopPropagation();
+      pauseBtn.style.background = "#1a73e8";
+      setTimeout(() => {
+        pauseBtn.style.background = "#2d3139";
+      }, 250);
       togglePlayPause();
     };
 
@@ -226,30 +287,148 @@
 
   // --- DOM Helpers ---
   function getLatestResponseContainer() {
-    const responses = document.querySelectorAll("model-response, .model-response-text, message-content");
+    const responses = queryAllDeep(document, (el) => {
+      const tag = (el.tagName || "").toLowerCase();
+      return tag === "model-response" || tag === "message-content" || el.classList?.contains("model-response-text");
+    });
     return responses.length ? responses[responses.length - 1] : null;
+  }
+
+  function getTurnContainer(latest) {
+    return (
+      latest.closest(
+        "response-container, .conversation-turn, [data-test-id*='response'], .response-container"
+      ) ||
+      latest.parentElement ||
+      document
+    );
+  }
+
+  function getElementLabel(el) {
+    return (
+      el.getAttribute("aria-label") ||
+      el.getAttribute("data-tooltip") ||
+      el.getAttribute("title") ||
+      el.innerText ||
+      el.textContent ||
+      ""
+    )
+      .trim()
+      .toLowerCase();
+  }
+
+  function findListenElement(root) {
+    const candidates = queryAllDeep(root, (el) => {
+      if (el.closest?.("#gemini-auto-listen-bar")) return false;
+      const tag = (el.tagName || "").toLowerCase();
+      const role = (el.getAttribute("role") || "").toLowerCase();
+      return tag === "button" || role === "button" || role === "menuitem";
+    });
+    return candidates.find((el) => {
+      const lbl = getElementLabel(el);
+      return (
+        lbl === "listen" ||
+        lbl.startsWith("listen ") ||
+        lbl.includes("read aloud") ||
+        lbl.includes("listen to")
+      );
+    });
+  }
+
+  function findMoreMenuButton(root) {
+    const candidates = queryAllDeep(root, (el) => {
+      if (el.closest?.("#gemini-auto-listen-bar")) return false;
+      const tag = (el.tagName || "").toLowerCase();
+      const role = (el.getAttribute("role") || "").toLowerCase();
+      return tag === "button" || role === "button";
+    });
+    return candidates.find((el) => {
+      const lbl = getElementLabel(el);
+      return (
+        lbl.includes("more") ||
+        lbl.includes("show more") ||
+        lbl.includes("options") ||
+        lbl === "⋮" ||
+        lbl === "more_vert"
+      );
+    });
+  }
+
+  function activateNativeListen(turnRoot, onComplete) {
+    let direct = findListenElement(turnRoot) || findListenElement(document);
+    if (direct && !direct.disabled) {
+      console.log("[Gemini Auto-Listen] Clicking direct Listen button:", getElementLabel(direct));
+      humanClick(direct);
+      if (onComplete) onComplete(true);
+      return;
+    }
+
+    const moreBtn = findMoreMenuButton(turnRoot);
+    if (moreBtn && !moreBtn.disabled) {
+      console.log("[Gemini Auto-Listen] Opening More menu to find Listen...");
+      humanClick(moreBtn);
+      setTimeout(() => {
+        const menuListen = findListenElement(document);
+        if (menuListen && !menuListen.disabled) {
+          console.log("[Gemini Auto-Listen] Clicking menu Listen item:", getElementLabel(menuListen));
+          humanClick(menuListen);
+          if (onComplete) onComplete(true);
+        } else {
+          if (onComplete) onComplete(false);
+        }
+      }, 300);
+      return;
+    }
+
+    if (onComplete) onComplete(false);
+  }
+
+  function speakWithFallback(text) {
+    if (!window.speechSynthesis || !text) return false;
+    try {
+      window.speechSynthesis.cancel();
+      const clean = text.replace(/\s+/g, " ").trim().slice(0, 1200);
+      const utter = new SpeechSynthesisUtterance(clean);
+      utter.onend = () => {
+        if (state.autoTalk) armMicrophone();
+      };
+      utter.onerror = () => {
+        if (state.autoTalk) armMicrophone();
+      };
+      window.speechSynthesis.speak(utter);
+      console.log("[Gemini Auto-Listen] Spoken via speechSynthesis fallback.");
+      return true;
+    } catch (err) {
+      console.warn("[Gemini Auto-Listen] speechSynthesis fallback failed:", err);
+      return false;
+    }
   }
 
   function isGenerating() {
     return Boolean(
-      document.querySelector(
-        'button[aria-label*="Stop generating" i], button[aria-label*="Stop response" i]'
-      )
+      queryAllDeep(document, (el) => {
+        if (el.closest?.("#gemini-auto-listen-bar")) return false;
+        const lbl = getElementLabel(el);
+        return lbl.includes("stop generating") || lbl.includes("stop response");
+      }).length
     );
   }
 
   function isSpeaking() {
     if (window.speechSynthesis && window.speechSynthesis.speaking) return true;
-    const pauseButtons = document.querySelectorAll(
-      'button[aria-label*="Pause" i], button[aria-label*="Stop listening" i], button[aria-label*="Stop speaking" i]'
+    return (
+      queryAllDeep(document, (el) => {
+        if (el.closest?.("#gemini-auto-listen-bar")) return false;
+        const lbl = getElementLabel(el);
+        return lbl.includes("pause") || lbl.includes("stop listening") || lbl.includes("stop speaking");
+      }).length > 0
     );
-    return pauseButtons.length > 0;
   }
 
   function isMicActive() {
     const micBtn = findMicButton();
     if (!micBtn) return false;
-    const label = (micBtn.getAttribute("aria-label") || "").toLowerCase();
+    const label = getElementLabel(micBtn);
     const pressed = micBtn.getAttribute("aria-pressed");
     return (
       pressed === "true" ||
@@ -260,32 +439,37 @@
   }
 
   function findMicButton() {
-    const buttons = Array.from(document.querySelectorAll("button"));
-    return buttons.find((b) => {
-      if (b.closest("#gemini-auto-listen-bar")) return false;
-      const label = (b.getAttribute("aria-label") || "").toLowerCase();
+    return queryAllDeep(document, (el) => {
+      if (el.closest?.("#gemini-auto-listen-bar")) return false;
+      const tag = (el.tagName || "").toLowerCase();
+      if (tag !== "button" && el.getAttribute("role") !== "button") return false;
+      const label = getElementLabel(el);
       return label.includes("microphone") || label.includes("use mic") || label.includes("voice input");
-    });
+    })[0];
   }
 
   function findSendButton() {
-    const buttons = Array.from(document.querySelectorAll("button"));
-    return buttons.find((b) => {
-      if (b.closest("#gemini-auto-listen-bar")) return false;
-      const label = (b.getAttribute("aria-label") || "").toLowerCase();
-      return (label.includes("send message") || label === "send") && !b.disabled;
-    });
+    return queryAllDeep(document, (el) => {
+      if (el.closest?.("#gemini-auto-listen-bar") || el.disabled) return false;
+      const tag = (el.tagName || "").toLowerCase();
+      if (tag !== "button" && el.getAttribute("role") !== "button") return false;
+      const label = getElementLabel(el);
+      return label.includes("send message") || label === "send";
+    })[0];
   }
 
   function getComposerElement() {
-    return document.querySelector('div[contenteditable="true"][role="textbox"], textarea');
+    return queryAllDeep(document, (el) => {
+      const tag = (el.tagName || "").toLowerCase();
+      return (el.isContentEditable && el.getAttribute("role") === "textbox") || tag === "textarea";
+    })[0];
   }
 
   function clearComposerBox() {
     const box = getComposerElement();
     if (!box) return;
     box.focus();
-    if (box.tagName === "TEXTAREA") {
+    if ((box.tagName || "").toLowerCase() === "textarea") {
       box.value = "";
     } else {
       box.innerHTML = "";
@@ -298,34 +482,47 @@
     if (!state.autoTalk || isGenerating() || isSpeaking() || isMicActive()) return;
     const mic = findMicButton();
     if (mic && !mic.disabled) {
-      mic.click();
+      humanClick(mic);
     }
   }
 
   function togglePlayPause() {
-    const latest = getLatestResponseContainer() || document;
-    const btns = Array.from(latest.querySelectorAll("button"));
-    const target = btns.find((b) => {
-      if (b.closest("#gemini-auto-listen-bar")) return false;
-      const lbl = (b.getAttribute("aria-label") || "").toLowerCase();
-      return lbl.includes("listen") || lbl.includes("pause");
+    const pauseBtn = queryAllDeep(document, (el) => {
+      if (el.closest?.("#gemini-auto-listen-bar")) return false;
+      const lbl = getElementLabel(el);
+      return lbl === "pause" || lbl.startsWith("pause ");
+    })[0];
+    if (pauseBtn) {
+      humanClick(pauseBtn);
+      return;
+    }
+
+    if (window.speechSynthesis && window.speechSynthesis.speaking) {
+      if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+      else window.speechSynthesis.pause();
+      return;
+    }
+
+    const latest = getLatestResponseContainer();
+    const scope = latest ? getTurnContainer(latest) : document;
+    const text = latest ? (latest.innerText || "").trim() : "";
+    activateNativeListen(scope, (started) => {
+      if (!started && text) speakWithFallback(text);
     });
-    if (target) target.click();
   }
 
   function stopAllAudioAndMic() {
     if (window.speechSynthesis) window.speechSynthesis.cancel();
-    const btns = Array.from(document.querySelectorAll("button"));
-    btns.forEach((b) => {
-      if (b.closest("#gemini-auto-listen-bar")) return;
-      const lbl = (b.getAttribute("aria-label") || "").toLowerCase();
+    queryAllDeep(document, (el) => {
+      if (el.closest?.("#gemini-auto-listen-bar")) return false;
+      const lbl = getElementLabel(el);
       if (lbl.includes("pause") || lbl.includes("stop listening") || lbl.includes("stop speaking")) {
-        b.click();
+        humanClick(el);
       }
     });
     if (isMicActive()) {
       const mic = findMicButton();
-      if (mic) mic.click();
+      if (mic) humanClick(mic);
     }
   }
 
@@ -341,27 +538,27 @@
     if (hash === lastSpokenHash) return;
     lastSpokenHash = hash;
 
-    // Scan for exec blocks in latest response only
     scanLatestForExecBlocks(latest);
 
-    const listenBtn = Array.from(latest.querySelectorAll("button")).find((b) =>
-      (b.getAttribute("aria-label") || "").toLowerCase().includes("listen")
-    );
-
-    if (listenBtn) {
-      setTimeout(() => {
-        listenBtn.click();
-        if (state.autoTalk) {
-          clearTimeout(ttsFallbackTimer);
-          ttsFallbackTimer = setTimeout(() => {
-            if (!isSpeaking()) armMicrophone();
-          }, 1800);
+    const turnRoot = getTurnContainer(latest);
+    setTimeout(() => {
+      activateNativeListen(turnRoot, (started) => {
+        if (started) {
+          if (state.autoTalk) {
+            clearTimeout(ttsFallbackTimer);
+            ttsFallbackTimer = setTimeout(() => {
+              if (!isSpeaking()) armMicrophone();
+            }, 1800);
+          }
+        } else {
+          const spoke = speakWithFallback(text);
+          if (!spoke && state.autoTalk) {
+            clearTimeout(micRearmTimer);
+            micRearmTimer = setTimeout(armMicrophone, 600);
+          }
         }
-      }, 600);
-    } else if (state.autoTalk) {
-      clearTimeout(micRearmTimer);
-      micRearmTimer = setTimeout(armMicrophone, 600);
-    }
+      });
+    }, 500);
   }
 
   function scheduleStableCheck() {
@@ -371,7 +568,7 @@
         wasGenerating = false;
         triggerPlaybackOnLatest();
       }
-    }, 600);
+    }, 500);
   }
 
   function evaluateTtsAndRearmMic() {
@@ -399,7 +596,6 @@
       return;
     }
 
-    // Check NATO phonetic "Bridge Confirm" trigger
     if (pendingExecCommand && /\b(bravo\s+charlie|bridge\s+confirm)\b/i.test(rawText)) {
       const cmdToRun = pendingExecCommand;
       pendingExecCommand = null;
@@ -421,7 +617,7 @@
           const sendBtn = findSendButton();
           if (sendBtn) {
             lastVoiceInputText = "";
-            sendBtn.click();
+            humanClick(sendBtn);
           }
         }
       }, 1600);
@@ -444,107 +640,24 @@
     if (window.__galRefreshBar) window.__galRefreshBar();
   }
 
-  function scanLatestForExecBlocks(container) {
-    if (!state.bridgeEnabled || !container) return;
-    const codeBlocks = container.querySelectorAll("pre code");
-    for (const block of codeBlocks) {
-      const cls = (block.className || "").toLowerCase();
-      if (!cls.includes("exec")) continue;
-      const cmd = (block.innerText || "").trim();
-      if (!cmd || cmd === lastExecHash) continue;
-      lastExecHash = cmd;
-      pendingExecCommand = cmd;
-      showSecurityBanner(cmd);
-      break;
-    }
-  }
-
   function removeSecurityBanner() {
-    const old = document.getElementById("gal-security-banner");
-    if (old) old.remove();
+    const banner = document.getElementById("gal-security-banner");
+    if (banner) banner.remove();
   }
 
-  function showSecurityBanner(cmd) {
-    removeSecurityBanner();
-    const banner = document.createElement("div");
-    banner.id = "gal-security-banner";
-    Object.assign(banner.style, {
-      position: "fixed",
-      bottom: "96px",
-      left: "50%",
-      transform: "translateX(-50%)",
-      zIndex: "999999",
-      background: "#b31412",
-      color: "#fff",
-      padding: "12px 18px",
-      borderRadius: "12px",
-      boxShadow: "0 6px 24px rgba(0,0,0,0.45)",
-      fontFamily: "system-ui, sans-serif",
-      fontSize: "13px",
-      maxWidth: "680px",
-      width: "90%",
-      border: "2px solid #f28b82"
+  function scanLatestForExecBlocks(container) {
+    if (!state.bridgeEnabled || !container || !bridgeOnline) return;
+    const codeBlocks = queryAllDeep(container, (el) => {
+      const tag = (el.tagName || "").toLowerCase();
+      return tag === "code" || tag === "pre";
     });
-
-    const header = document.createElement("div");
-    header.style.fontWeight = "700";
-    header.style.marginBottom = "6px";
-    header.textContent = `⚠ SECURITY HAZARD — TERMINAL BRIDGE COMMAND READY (${getPstTimestamp()})`;
-
-    const pre = document.createElement("pre");
-    pre.textContent = cmd;
-    Object.assign(pre.style, {
-      background: "rgba(0,0,0,0.35)",
-      padding: "8px",
-      borderRadius: "6px",
-      margin: "6px 0 10px 0",
-      whiteSpace: "pre-wrap",
-      fontSize: "12px"
-    });
-
-    const hint = document.createElement("div");
-    hint.textContent = 'Say "Bridge Confirm" (or "Bravo Charlie") or click Execute to run in local terminal:';
-    hint.style.marginBottom = "8px";
-
-    const btnRow = document.createElement("div");
-    btnRow.style.display = "flex";
-    btnRow.style.gap = "8px";
-
-    const runBtn = document.createElement("button");
-    runBtn.textContent = "Execute Command";
-    Object.assign(runBtn.style, {
-      background: "#fff",
-      color: "#b31412",
-      border: "none",
-      borderRadius: "6px",
-      padding: "6px 12px",
-      fontWeight: "700",
-      cursor: "pointer"
-    });
-    runBtn.onclick = () => {
-      pendingExecCommand = null;
-      removeSecurityBanner();
-      executeBridgeCommand(cmd);
-    };
-
-    const dismissBtn = document.createElement("button");
-    dismissBtn.textContent = "Dismiss";
-    Object.assign(dismissBtn.style, {
-      background: "rgba(0,0,0,0.3)",
-      color: "#fff",
-      border: "1px solid rgba(255,255,255,0.4)",
-      borderRadius: "6px",
-      padding: "6px 12px",
-      cursor: "pointer"
-    });
-    dismissBtn.onclick = () => {
-      pendingExecCommand = null;
-      removeSecurityBanner();
-    };
-
-    btnRow.append(runBtn, dismissBtn);
-    banner.append(header, pre, hint, btnRow);
-    document.body.appendChild(banner);
+    for (const block of codeBlocks) {
+      const raw = (block.textContent || "").trim();
+      if (raw.startsWith("exec\n")) {
+        pendingExecCommand = raw.slice(5).trim();
+        break;
+      }
+    }
   }
 
   async function executeBridgeCommand(cmd) {
@@ -560,7 +673,7 @@
       if (box) {
         box.focus();
         const formatted = `[Terminal Output @ ${getPstTimestamp()}]\n\`\`\`text\n${output}\n\`\`\``;
-        if (box.tagName === "TEXTAREA") {
+        if ((box.tagName || "").toLowerCase() === "textarea") {
           box.value = formatted;
         } else {
           box.innerText = formatted;
@@ -611,5 +724,5 @@
     }
   }, 600);
 
-  console.log(`[Gemini Auto-Listen v${VERSION}] Ready (observer-free).`);
+  console.log(`[Gemini Auto-Listen v${VERSION}] Ready.`);
 })();
