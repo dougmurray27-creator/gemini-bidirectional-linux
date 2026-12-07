@@ -1,75 +1,47 @@
-/**
- * Gemini Auto-Listen & Human-Gated PTY Bridge (v9.3)
- * ====================================================
- * AUTHORSHIP & CONCEPTION TIMESTAMP:
- *   Created / Revised: 2026-12-06 20:38:00 PST (America/Los_Angeles, 24-Hour)
- *   Co-Authors: Douglas Evan Murray & Gemini
- *
- * WHY THIS EXISTS & WHAT PROBLEM IT SOLVES:
- * 1. Hands-Free Voice Loop: Automatically re-arms the Gemini microphone after
- *    a spoken response finishes, eliminating repeated mouse clicks during live
- *    voice engineering sessions.
- * 2. Zero-Copy-Paste Terminal Loop: Detects tagged command blocks (`exec`) in
- *    Gemini responses and relays user-approved commands to a stateful local
- *    PTY daemon (`bridge.py` on 127.0.0.1:8765), then injects the terminal
- *    output straight back into chat.
- * 3. Sideways Injection ("Bridge Hold"): Lets the human pause execution
- *    mid-workflow to talk with Gemini about changing the next iteration—or
- *    edit the queued command inline—without losing PTY shell state.
- * 4. "Brain-Buffer Refresh" Context Banner + Visual Voice Prompt Cues:
- *    Displays a persistent 2–3 line plain-English summary alongside explicit
- *    "Say Out Loud" prompt badges (`"Bridge Execute"`, `"Bridge Hold"`,
- *    `"Bridge Skip"`), and listens locally via Web Speech API so the user can
- *    authorize, hold, or harden steps purely by voice without guessing phrases.
- * 5. Severe Security Hazard Circuit-Breaker with 24-Hour PST Provenance Stamp:
- *    Flags risky operations in a red warning banner stamped with exact Pacific
- *    Standard Time (`YYYY-MM-DD HH:MM:SS PST/PDT`) and a dynamic NATO phonetic
- *    challenge code (`"Bridge Confirm <Phonetic> <Digit>"`) to prevent
- *    accidental spoken triggers while offering `"Bridge Harden"` to rewrite
- *    the command securely.
- */
-
 (() => {
-  if (window.__geminiAutoListenV93Loaded) return;
-  window.__geminiAutoListenV93Loaded = true;
+  const VERSION = "9.5";
+  if (window.__geminiAutoListenLoaded === VERSION) return;
+  window.__geminiAutoListenLoaded = VERSION;
 
-  const BRIDGE_URL = "http://127.0.0.1:8765/exec";
-  let autoListenPaused = false;
-  let wasSpeaking = false;
-  let lastHandledBlockHash = "";
-  let pendingCommand = null;
-  let pendingSummary = "";
-  let pendingTimestampPST = "";
-  let activeSecurityChallenge = null; // { spoken: "alpha seven", display: "Alpha Seven" }
-  let gateRecognition = null;
+  const BRIDGE_URL = "http://127.0.0.1:8765";
+  const STORAGE_KEY = "gemini_auto_listen_state_v95";
 
-  const NATO_WORDS = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Hotel", "Sierra", "Tango", "Victor"];
-  const NUMBER_WORDS = [
-    { word: "One", digit: "1" },
-    { word: "Two", digit: "2" },
-    { word: "Three", digit: "3" },
-    { word: "Four", digit: "4" },
-    { word: "Five", digit: "5" },
-    { word: "Six", digit: "6" },
-    { word: "Seven", digit: "7" },
-    { word: "Eight", digit: "8" },
-    { word: "Nine", digit: "9" },
-  ];
+  const defaultState = {
+    autoListen: true,
+    autoTalk: true,
+    autoSend: true,
+    bridgeEnabled: true,
+    barTop: "76px",
+    barRight: "24px",
+    barLeft: ""
+  };
 
-  function generatePhoneticChallenge() {
-    const nato = NATO_WORDS[Math.floor(Math.random() * NATO_WORDS.length)];
-    const num = NUMBER_WORDS[Math.floor(Math.random() * NUMBER_WORDS.length)];
-    return {
-      display: `${nato} ${num.word}`,
-      matchPatterns: [
-        `${nato.toLowerCase()} ${num.word.toLowerCase()}`,
-        `${nato.toLowerCase()} ${num.digit}`,
-      ],
-    };
+  let state = { ...defaultState };
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+    state = { ...defaultState, ...saved };
+  } catch (_) {}
+
+  function saveState() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch (_) {}
   }
 
-  // Format exact 24-hour Pacific Time stamp: YYYY-MM-DD HH:MM:SS PST/PDT
-  function getPacificTimestamp24() {
+  let wasGenerating = false;
+  let lastSpokenHash = "";
+  let lastExecHash = "";
+  let lastVoiceInputText = "";
+  let bridgeOnline = false;
+  let pendingExecCommand = null;
+
+  let settleTimer = null;
+  let micRearmTimer = null;
+  let ttsFallbackTimer = null;
+  let autoSendTimer = null;
+
+  // --- Timestamp Helper (24-Hour PST) ---
+  function getPstTimestamp() {
     const now = new Date();
     const parts = new Intl.DateTimeFormat("en-CA", {
       timeZone: "America/Los_Angeles",
@@ -79,597 +51,565 @@
       hour: "2-digit",
       minute: "2-digit",
       second: "2-digit",
-      hour12: false,
-      timeZoneName: "short",
+      hour12: false
     }).formatToParts(now);
-
-    const get = (type) => (parts.find((p) => p.type === type) || {}).value || "";
-    return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}:${get("second")} ${get("timeZoneName")}`;
+    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+    return `${map.year}-${map.month}-${map.day} ${map.hour}:${map.minute}:${map.second} PST`;
   }
 
-  // Client-side heuristic patterns for severe security hazards (failsafe layer)
-  const HAZARD_RULES = [
-    { pattern: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b/, reason: "Recursive forced deletion (rm -rf) can permanently wipe directories." },
-    { pattern: /\bchmod\s+(-R\s+)?777\b/, reason: "World-writable permissions (chmod 777) expose files to any local user or process." },
-    { pattern: /0\.0\.0\.0/, reason: "Binding to 0.0.0.0 exposes the service to your entire local network instead of localhost." },
-    { pattern: /\b(ufw\s+disable|iptables\s+-F)\b/, reason: "Disabling or flushing firewall rules exposes all listening ports." },
-    { pattern: /\b(curl|wget)\b[^|\n]+\|\s*(sudo\s+)?(ba)?sh\b/, reason: "Piping remote scripts directly into a shell executes unverified code." },
-    { pattern: /\/etc\/(sudoers|shadow|passwd)|~\/\.ssh/, reason: "Modifies critical authentication, privilege escalation, or SSH key files." },
-    { pattern: /\bdd\s+if=|\bmkfs\./, reason: "Raw block-device write or filesystem format can destroy disk partitions." },
-  ];
+  // --- Draggable Floating Control Bar ---
+  function createControlBar() {
+    const existing = document.getElementById("gemini-auto-listen-bar");
+    if (existing) existing.remove();
 
-  function detectSecurityHazard(command, explicitSecurityNote) {
-    if (explicitSecurityNote) return explicitSecurityNote;
-    for (const rule of HAZARD_RULES) {
-      if (rule.pattern.test(command)) return rule.reason;
+    const bar = document.createElement("div");
+    bar.id = "gemini-auto-listen-bar";
+    Object.assign(bar.style, {
+      position: "fixed",
+      top: state.barTop || "76px",
+      right: state.barLeft ? "auto" : (state.barRight || "24px"),
+      left: state.barLeft || "auto",
+      zIndex: "999999",
+      display: "flex",
+      flexWrap: "wrap",
+      gap: "6px",
+      padding: "6px 10px",
+      borderRadius: "999px",
+      background: "rgba(20, 22, 27, 0.94)",
+      color: "#fff",
+      fontFamily: "system-ui, -apple-system, sans-serif",
+      fontSize: "12px",
+      boxShadow: "0 4px 16px rgba(0,0,0,0.38)",
+      alignItems: "center",
+      cursor: "grab",
+      userSelect: "none",
+      border: "1px solid rgba(255,255,255,0.12)"
+    });
+
+    const mkBtn = (id, text) => {
+      const btn = document.createElement("button");
+      btn.id = id;
+      btn.textContent = text;
+      Object.assign(btn.style, {
+        border: "none",
+        borderRadius: "999px",
+        padding: "4px 9px",
+        cursor: "pointer",
+        fontSize: "11.5px",
+        fontWeight: "600",
+        background: "#2d3139",
+        color: "#fff",
+        transition: "background 0.15s ease"
+      });
+      return btn;
+    };
+
+    const grip = document.createElement("span");
+    grip.textContent = "⠿";
+    grip.title = "Drag toolbar";
+    grip.style.opacity = "0.6";
+    grip.style.padding = "0 2px";
+
+    const listenBtn = mkBtn("gal-btn-listen", "");
+    const talkBtn = mkBtn("gal-btn-talk", "");
+    const sendBtn = mkBtn("gal-btn-send", "");
+    const pauseBtn = mkBtn("gal-btn-pause", "Pause");
+    const stopBtn = mkBtn("gal-btn-stop", "Stop");
+    const clearBtn = mkBtn("gal-btn-clear", "Clear");
+    const bridgeBadge = mkBtn("gal-btn-bridge", "Bridge: ...");
+
+    function refreshButtons() {
+      listenBtn.textContent = state.autoListen ? "Auto-Listen: ON" : "Auto-Listen: OFF";
+      listenBtn.style.background = state.autoListen ? "#1a73e8" : "#3c4043";
+
+      talkBtn.textContent = state.autoTalk ? "Auto-Talk: ON" : "Auto-Talk: OFF";
+      talkBtn.style.background = state.autoTalk ? "#188038" : "#3c4043";
+
+      sendBtn.textContent = state.autoSend ? "Auto-Send: ON" : "Auto-Send: OFF";
+      sendBtn.style.background = state.autoSend ? "#0b8043" : "#3c4043";
+
+      bridgeBadge.textContent = !state.bridgeEnabled
+        ? "Bridge: OFF"
+        : bridgeOnline
+          ? "Bridge: ON"
+          : "Bridge: Offline";
+      bridgeBadge.style.background = !state.bridgeEnabled
+        ? "#3c4043"
+        : bridgeOnline
+          ? "#137333"
+          : "#8c1d18";
     }
-    return null;
+
+    listenBtn.onclick = (e) => {
+      e.stopPropagation();
+      state.autoListen = !state.autoListen;
+      saveState();
+      refreshButtons();
+    };
+
+    talkBtn.onclick = (e) => {
+      e.stopPropagation();
+      state.autoTalk = !state.autoTalk;
+      saveState();
+      refreshButtons();
+      if (state.autoTalk) armMicrophone();
+    };
+
+    sendBtn.onclick = (e) => {
+      e.stopPropagation();
+      state.autoSend = !state.autoSend;
+      saveState();
+      refreshButtons();
+    };
+
+    bridgeBadge.onclick = (e) => {
+      e.stopPropagation();
+      state.bridgeEnabled = !state.bridgeEnabled;
+      saveState();
+      refreshButtons();
+      if (state.bridgeEnabled) checkBridgeHealth();
+    };
+
+    pauseBtn.onclick = (e) => {
+      e.stopPropagation();
+      togglePlayPause();
+    };
+
+    stopBtn.onclick = (e) => {
+      e.stopPropagation();
+      stopAllAudioAndMic();
+    };
+
+    clearBtn.onclick = (e) => {
+      e.stopPropagation();
+      clearComposerBox();
+    };
+
+    // Drag logic
+    let dragging = false;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    bar.addEventListener("mousedown", (e) => {
+      if (e.target.tagName === "BUTTON") return;
+      dragging = true;
+      bar.style.cursor = "grabbing";
+      const rect = bar.getBoundingClientRect();
+      offsetX = e.clientX - rect.left;
+      offsetY = e.clientY - rect.top;
+    });
+
+    document.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      const newLeft = Math.max(8, Math.min(window.innerWidth - bar.offsetWidth - 8, e.clientX - offsetX));
+      const newTop = Math.max(8, Math.min(window.innerHeight - bar.offsetHeight - 8, e.clientY - offsetY));
+      bar.style.left = `${newLeft}px`;
+      bar.style.top = `${newTop}px`;
+      bar.style.right = "auto";
+      state.barLeft = `${newLeft}px`;
+      state.barTop = `${newTop}px`;
+      state.barRight = "";
+    });
+
+    document.addEventListener("mouseup", () => {
+      if (!dragging) return;
+      dragging = false;
+      bar.style.cursor = "grab";
+      saveState();
+    });
+
+    bar.append(grip, listenBtn, talkBtn, sendBtn, pauseBtn, stopBtn, clearBtn, bridgeBadge);
+    document.body.appendChild(bar);
+    refreshButtons();
+    window.__galRefreshBar = refreshButtons;
   }
 
-  // --- 1. Floating Top-Right Voice Control Bar ---
-  const voiceBar = document.createElement("div");
-  voiceBar.id = "gemini-voice-control-bar";
-  Object.assign(voiceBar.style, {
-    position: "fixed",
-    top: "76px",
-    right: "24px",
-    zIndex: "99999",
-    display: "flex",
-    gap: "8px",
-    alignItems: "center",
-    background: "rgba(24, 26, 32, 0.94)",
-    color: "#f1f3f4",
-    padding: "8px 12px",
-    borderRadius: "10px",
-    border: "1px solid rgba(255, 255, 255, 0.16)",
-    boxShadow: "0 4px 16px rgba(0, 0, 0, 0.35)",
-    fontFamily: "system-ui, -apple-system, sans-serif",
-    fontSize: "13px",
-  });
+  // --- DOM Helpers ---
+  function getLatestResponseContainer() {
+    const responses = document.querySelectorAll("model-response, .model-response-text, message-content");
+    return responses.length ? responses[responses.length - 1] : null;
+  }
 
-  const statusBadge = document.createElement("span");
-  statusBadge.textContent = "Mic Loop: Active";
-  statusBadge.style.fontWeight = "600";
-  statusBadge.style.color = "#8ab4f8";
+  function isGenerating() {
+    return Boolean(
+      document.querySelector(
+        'button[aria-label*="Stop generating" i], button[aria-label*="Stop response" i]'
+      )
+    );
+  }
 
-  const pauseBtn = document.createElement("button");
-  pauseBtn.textContent = "Pause (Alt+Space)";
-  Object.assign(pauseBtn.style, {
-    background: "#303134",
-    color: "#e8eaed",
-    border: "1px solid #5f6368",
-    borderRadius: "6px",
-    padding: "4px 10px",
-    cursor: "pointer",
-  });
+  function isSpeaking() {
+    if (window.speechSynthesis && window.speechSynthesis.speaking) return true;
+    const pauseButtons = document.querySelectorAll(
+      'button[aria-label*="Pause" i], button[aria-label*="Stop listening" i], button[aria-label*="Stop speaking" i]'
+    );
+    return pauseButtons.length > 0;
+  }
 
-  const stopBtn = document.createElement("button");
-  stopBtn.textContent = "Stop (Esc)";
-  Object.assign(stopBtn.style, {
-    background: "#5c2b29",
-    color: "#f28b82",
-    border: "1px solid #f28b82",
-    borderRadius: "6px",
-    padding: "4px 10px",
-    cursor: "pointer",
-  });
+  function isMicActive() {
+    const micBtn = findMicButton();
+    if (!micBtn) return false;
+    const label = (micBtn.getAttribute("aria-label") || "").toLowerCase();
+    const pressed = micBtn.getAttribute("aria-pressed");
+    return (
+      pressed === "true" ||
+      label.includes("stop") ||
+      label.includes("listening") ||
+      label.includes("mute")
+    );
+  }
 
-  voiceBar.append(statusBadge, pauseBtn, stopBtn);
-  document.body.appendChild(voiceBar);
+  function findMicButton() {
+    const buttons = Array.from(document.querySelectorAll("button"));
+    return buttons.find((b) => {
+      if (b.closest("#gemini-auto-listen-bar")) return false;
+      const label = (b.getAttribute("aria-label") || "").toLowerCase();
+      return label.includes("microphone") || label.includes("use mic") || label.includes("voice input");
+    });
+  }
 
-  // --- 2. Persistent Context Card + Visual Voice Prompt Cues + Security Banner ---
-  const gateCard = document.createElement("div");
-  gateCard.id = "gemini-pty-gate-card";
-  Object.assign(gateCard.style, {
-    position: "fixed",
-    top: "126px",
-    right: "24px",
-    width: "460px",
-    maxWidth: "92vw",
-    zIndex: "99999",
-    display: "none",
-    flexDirection: "column",
-    gap: "10px",
-    background: "#1e2028",
-    color: "#e8eaed",
-    padding: "14px 16px",
-    borderRadius: "12px",
-    border: "1px solid #8ab4f8",
-    boxShadow: "0 8px 28px rgba(0, 0, 0, 0.45)",
-    fontFamily: "system-ui, -apple-system, sans-serif",
-    fontSize: "13px",
-  });
+  function findSendButton() {
+    const buttons = Array.from(document.querySelectorAll("button"));
+    return buttons.find((b) => {
+      if (b.closest("#gemini-auto-listen-bar")) return false;
+      const label = (b.getAttribute("aria-label") || "").toLowerCase();
+      return (label.includes("send message") || label === "send") && !b.disabled;
+    });
+  }
 
-  const stepHeader = document.createElement("div");
-  Object.assign(stepHeader.style, {
-    fontWeight: "700",
-    fontSize: "12px",
-    textTransform: "uppercase",
-    letterSpacing: "0.04em",
-    color: "#8ab4f8",
-  });
+  function getComposerElement() {
+    return document.querySelector('div[contenteditable="true"][role="textbox"], textarea');
+  }
 
-  // 2–3 line plain-English "brain-buffer" summary
-  const contextSummary = document.createElement("div");
-  Object.assign(contextSummary.style, {
-    lineHeight: "1.45",
-    color: "#f1f3f4",
-    background: "rgba(138, 180, 248, 0.08)",
-    padding: "8px 10px",
-    borderRadius: "8px",
-    borderLeft: "3px solid #8ab4f8",
-  });
+  function clearComposerBox() {
+    const box = getComposerElement();
+    if (!box) return;
+    box.focus();
+    if (box.tagName === "TEXTAREA") {
+      box.value = "";
+    } else {
+      box.innerHTML = "";
+    }
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    lastVoiceInputText = "";
+  }
 
-  // Visual "Say Out Loud" Suggested Prompt Replies Box
-  const voiceCueBox = document.createElement("div");
-  Object.assign(voiceCueBox.style, {
-    display: "flex",
-    flexDirection: "column",
-    gap: "6px",
-    background: "#16181f",
-    border: "1px solid #3c4043",
-    borderRadius: "8px",
-    padding: "8px 10px",
-  });
+  function armMicrophone() {
+    if (!state.autoTalk || isGenerating() || isSpeaking() || isMicActive()) return;
+    const mic = findMicButton();
+    if (mic && !mic.disabled) {
+      mic.click();
+    }
+  }
 
-  const voiceCueTitle = document.createElement("div");
-  voiceCueTitle.textContent = "SAY OUT LOUD TO CONTROL:";
-  Object.assign(voiceCueTitle.style, {
-    fontSize: "11px",
-    fontWeight: "700",
-    letterSpacing: "0.05em",
-    color: "#9aa0a6",
-  });
+  function togglePlayPause() {
+    const latest = getLatestResponseContainer() || document;
+    const btns = Array.from(latest.querySelectorAll("button"));
+    const target = btns.find((b) => {
+      if (b.closest("#gemini-auto-listen-bar")) return false;
+      const lbl = (b.getAttribute("aria-label") || "").toLowerCase();
+      return lbl.includes("listen") || lbl.includes("pause");
+    });
+    if (target) target.click();
+  }
 
-  const voiceCuePills = document.createElement("div");
-  Object.assign(voiceCuePills.style, {
-    display: "flex",
-    flexWrap: "wrap",
-    gap: "6px",
-  });
+  function stopAllAudioAndMic() {
+    if (window.speechSynthesis) window.speechSynthesis.cancel();
+    const btns = Array.from(document.querySelectorAll("button"));
+    btns.forEach((b) => {
+      if (b.closest("#gemini-auto-listen-bar")) return;
+      const lbl = (b.getAttribute("aria-label") || "").toLowerCase();
+      if (lbl.includes("pause") || lbl.includes("stop listening") || lbl.includes("stop speaking")) {
+        b.click();
+      }
+    });
+    if (isMicActive()) {
+      const mic = findMicButton();
+      if (mic) mic.click();
+    }
+  }
 
-  const voiceHeardStatus = document.createElement("div");
-  Object.assign(voiceHeardStatus.style, {
-    fontFamily: "monospace",
-    fontSize: "11px",
-    color: "#81c995",
-  });
+  // --- TTS Playback & Mic Re-arming ---
+  function triggerPlaybackOnLatest() {
+    if (!state.autoListen) return;
+    const latest = getLatestResponseContainer();
+    if (!latest) return;
 
-  voiceCueBox.append(voiceCueTitle, voiceCuePills, voiceHeardStatus);
+    const text = (latest.innerText || "").trim();
+    if (!text) return;
+    const hash = `${text.slice(0, 100)}::${text.length}`;
+    if (hash === lastSpokenHash) return;
+    lastSpokenHash = hash;
 
-  // Severe Security Hazard Red Banner with 24-Hour PST Provenance Stamp
-  const securityBanner = document.createElement("div");
-  Object.assign(securityBanner.style, {
-    display: "none",
-    flexDirection: "column",
-    gap: "8px",
-    background: "rgba(217, 48, 37, 0.18)",
-    border: "1px solid #f28b82",
-    borderLeft: "4px solid #ea4335",
-    borderRadius: "8px",
-    padding: "10px",
-    color: "#fad2cf",
-  });
+    // Scan for exec blocks in latest response only
+    scanLatestForExecBlocks(latest);
 
-  const securityTimestamp = document.createElement("div");
-  Object.assign(securityTimestamp.style, {
-    fontFamily: "monospace",
-    fontSize: "11px",
-    color: "#f28b82",
-    letterSpacing: "0.03em",
-  });
+    const listenBtn = Array.from(latest.querySelectorAll("button")).find((b) =>
+      (b.getAttribute("aria-label") || "").toLowerCase().includes("listen")
+    );
 
-  const securityText = document.createElement("div");
-  securityText.style.lineHeight = "1.4";
-  securityText.style.fontWeight = "600";
+    if (listenBtn) {
+      setTimeout(() => {
+        listenBtn.click();
+        if (state.autoTalk) {
+          clearTimeout(ttsFallbackTimer);
+          ttsFallbackTimer = setTimeout(() => {
+            if (!isSpeaking()) armMicrophone();
+          }, 1800);
+        }
+      }, 600);
+    } else if (state.autoTalk) {
+      clearTimeout(micRearmTimer);
+      micRearmTimer = setTimeout(armMicrophone, 600);
+    }
+  }
 
-  const securityBtnRow = document.createElement("div");
-  Object.assign(securityBtnRow.style, {
-    display: "flex",
-    flexWrap: "wrap",
-    gap: "6px",
-  });
+  function scheduleStableCheck() {
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => {
+      if (!isGenerating()) {
+        wasGenerating = false;
+        triggerPlaybackOnLatest();
+      }
+    }, 600);
+  }
 
-  const makeBtn = (label, bg, fg) => {
-    const b = document.createElement("button");
-    b.textContent = label;
-    Object.assign(b.style, {
-      background: bg,
-      color: fg,
+  function evaluateTtsAndRearmMic() {
+    if (state.autoTalk && !isGenerating() && !isSpeaking() && !isMicActive()) {
+      const box = getComposerElement();
+      const currentText = box ? (box.innerText || box.value || "").trim() : "";
+      if (!currentText && !micRearmTimer) {
+        micRearmTimer = setTimeout(() => {
+          micRearmTimer = null;
+          armMicrophone();
+        }, 900);
+      }
+    }
+  }
+
+  // --- Voice Auto-Send & NATO Phonetic Bridge Confirmation ---
+  function evaluateVoiceAutoSend() {
+    const box = getComposerElement();
+    if (!box) return;
+    const rawText = (box.innerText || box.value || "").trim();
+
+    if (!rawText) {
+      lastVoiceInputText = "";
+      clearTimeout(autoSendTimer);
+      return;
+    }
+
+    // Check NATO phonetic "Bridge Confirm" trigger
+    if (pendingExecCommand && /\b(bravo\s+charlie|bridge\s+confirm)\b/i.test(rawText)) {
+      const cmdToRun = pendingExecCommand;
+      pendingExecCommand = null;
+      removeSecurityBanner();
+      clearComposerBox();
+      executeBridgeCommand(cmdToRun);
+      return;
+    }
+
+    if (!state.autoSend || isGenerating() || isSpeaking()) return;
+
+    if (rawText !== lastVoiceInputText) {
+      lastVoiceInputText = rawText;
+      clearTimeout(autoSendTimer);
+      autoSendTimer = setTimeout(() => {
+        const latestBox = getComposerElement();
+        const finalText = latestBox ? (latestBox.innerText || latestBox.value || "").trim() : "";
+        if (finalText && finalText === lastVoiceInputText && !isGenerating()) {
+          const sendBtn = findSendButton();
+          if (sendBtn) {
+            lastVoiceInputText = "";
+            sendBtn.click();
+          }
+        }
+      }, 1600);
+    }
+  }
+
+  // --- Local PTY Terminal Bridge & Security Banner ---
+  async function checkBridgeHealth() {
+    if (!state.bridgeEnabled) {
+      bridgeOnline = false;
+      if (window.__galRefreshBar) window.__galRefreshBar();
+      return;
+    }
+    try {
+      const res = await fetch(`${BRIDGE_URL}/health`, { method: "GET" });
+      bridgeOnline = res.ok;
+    } catch (_) {
+      bridgeOnline = false;
+    }
+    if (window.__galRefreshBar) window.__galRefreshBar();
+  }
+
+  function scanLatestForExecBlocks(container) {
+    if (!state.bridgeEnabled || !container) return;
+    const codeBlocks = container.querySelectorAll("pre code");
+    for (const block of codeBlocks) {
+      const cls = (block.className || "").toLowerCase();
+      if (!cls.includes("exec")) continue;
+      const cmd = (block.innerText || "").trim();
+      if (!cmd || cmd === lastExecHash) continue;
+      lastExecHash = cmd;
+      pendingExecCommand = cmd;
+      showSecurityBanner(cmd);
+      break;
+    }
+  }
+
+  function removeSecurityBanner() {
+    const old = document.getElementById("gal-security-banner");
+    if (old) old.remove();
+  }
+
+  function showSecurityBanner(cmd) {
+    removeSecurityBanner();
+    const banner = document.createElement("div");
+    banner.id = "gal-security-banner";
+    Object.assign(banner.style, {
+      position: "fixed",
+      bottom: "96px",
+      left: "50%",
+      transform: "translateX(-50%)",
+      zIndex: "999999",
+      background: "#b31412",
+      color: "#fff",
+      padding: "12px 18px",
+      borderRadius: "12px",
+      boxShadow: "0 6px 24px rgba(0,0,0,0.45)",
+      fontFamily: "system-ui, sans-serif",
+      fontSize: "13px",
+      maxWidth: "680px",
+      width: "90%",
+      border: "2px solid #f28b82"
+    });
+
+    const header = document.createElement("div");
+    header.style.fontWeight = "700";
+    header.style.marginBottom = "6px";
+    header.textContent = `⚠ SECURITY HAZARD — TERMINAL BRIDGE COMMAND READY (${getPstTimestamp()})`;
+
+    const pre = document.createElement("pre");
+    pre.textContent = cmd;
+    Object.assign(pre.style, {
+      background: "rgba(0,0,0,0.35)",
+      padding: "8px",
+      borderRadius: "6px",
+      margin: "6px 0 10px 0",
+      whiteSpace: "pre-wrap",
+      fontSize: "12px"
+    });
+
+    const hint = document.createElement("div");
+    hint.textContent = 'Say "Bridge Confirm" (or "Bravo Charlie") or click Execute to run in local terminal:';
+    hint.style.marginBottom = "8px";
+
+    const btnRow = document.createElement("div");
+    btnRow.style.display = "flex";
+    btnRow.style.gap = "8px";
+
+    const runBtn = document.createElement("button");
+    runBtn.textContent = "Execute Command";
+    Object.assign(runBtn.style, {
+      background: "#fff",
+      color: "#b31412",
       border: "none",
       borderRadius: "6px",
-      padding: "6px 10px",
-      fontWeight: "600",
-      fontSize: "12px",
-      cursor: "pointer",
+      padding: "6px 12px",
+      fontWeight: "700",
+      cursor: "pointer"
     });
-    return b;
-  };
+    runBtn.onclick = () => {
+      pendingExecCommand = null;
+      removeSecurityBanner();
+      executeBridgeCommand(cmd);
+    };
 
-  const secYesBtn = makeBtn("Yes, Proceed", "#c5221f", "#ffffff");
-  const secNoBtn = makeBtn("No, Cancel", "#3c4043", "#e8eaed");
-  const secHardenBtn = makeBtn("Alter to More Secure", "#1a73e8", "#ffffff");
+    const dismissBtn = document.createElement("button");
+    dismissBtn.textContent = "Dismiss";
+    Object.assign(dismissBtn.style, {
+      background: "rgba(0,0,0,0.3)",
+      color: "#fff",
+      border: "1px solid rgba(255,255,255,0.4)",
+      borderRadius: "6px",
+      padding: "6px 12px",
+      cursor: "pointer"
+    });
+    dismissBtn.onclick = () => {
+      pendingExecCommand = null;
+      removeSecurityBanner();
+    };
 
-  securityBtnRow.append(secYesBtn, secNoBtn, secHardenBtn);
-  securityBanner.append(securityTimestamp, securityText, securityBtnRow);
-
-  // Editable command drawer
-  const cmdEditor = document.createElement("textarea");
-  cmdEditor.rows = 4;
-  Object.assign(cmdEditor.style, {
-    width: "100%",
-    boxSizing: "border-box",
-    background: "#121317",
-    color: "#81c995",
-    border: "1px solid #3c4043",
-    borderRadius: "6px",
-    padding: "8px",
-    fontFamily: "monospace",
-    fontSize: "12px",
-    resize: "vertical",
-  });
-
-  // Standard three-way gate row
-  const standardBtnRow = document.createElement("div");
-  Object.assign(standardBtnRow.style, {
-    display: "flex",
-    gap: "8px",
-    justifyContent: "flex-end",
-  });
-
-  const runBtn = makeBtn("Run", "#1e8e3e", "#ffffff");
-  const holdBtn = makeBtn("Hold / Discuss", "#f9ab00", "#202124");
-  const skipBtn = makeBtn("Skip", "#3c4043", "#e8eaed");
-
-  standardBtnRow.append(skipBtn, holdBtn, runBtn);
-  gateCard.append(stepHeader, contextSummary, voiceCueBox, securityBanner, cmdEditor, standardBtnRow);
-  document.body.appendChild(gateCard);
-
-  function renderVoiceCuePills(cues) {
-    voiceCuePills.innerHTML = "";
-    for (const cue of cues) {
-      const pill = document.createElement("span");
-      pill.textContent = `"${cue.phrase}"`;
-      Object.assign(pill.style, {
-        background: cue.bg || "#282a36",
-        color: cue.fg || "#e8eaed",
-        border: `1px solid ${cue.border || "#5f6368"}`,
-        borderRadius: "6px",
-        padding: "4px 8px",
-        fontFamily: "monospace",
-        fontSize: "12px",
-        fontWeight: "700",
-      });
-      voiceCuePills.appendChild(pill);
-    }
+    btnRow.append(runBtn, dismissBtn);
+    banner.append(header, pre, hint, btnRow);
+    document.body.appendChild(banner);
   }
 
-  // --- 3. Local Gate Voice Listener & TTS Prompt ---
-  function stopGateVoiceListener() {
-    if (gateRecognition) {
-      try {
-        gateRecognition.onend = null;
-        gateRecognition.stop();
-      } catch (_) {}
-      gateRecognition = null;
-    }
-  }
-
-  function startGateVoiceListener() {
-    stopGateVoiceListener();
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRec || !pendingCommand) {
-      voiceHeardStatus.textContent = "Voice gate: Click a button or use chrome mic.";
-      return;
-    }
-
-    gateRecognition = new SpeechRec();
-    gateRecognition.lang = "en-US";
-    gateRecognition.continuous = true;
-    gateRecognition.interimResults = true;
-
-    voiceHeardStatus.textContent = "Listening for 'Bridge ...' command...";
-
-    gateRecognition.onresult = (event) => {
-      if (!document.hasFocus() || !pendingCommand) return;
-      const latest = event.results[event.results.length - 1];
-      const transcript = latest[0].transcript.trim().toLowerCase();
-      voiceHeardStatus.textContent = `Heard: "${transcript}"`;
-
-      if (!latest.isFinal) return;
-
-      if (activeSecurityChallenge) {
-        // Security hazard mode: require exact dynamic challenge code or explicit harden/cancel
-        const matchedChallenge = activeSecurityChallenge.matchPatterns.some((p) =>
-          transcript.includes(`bridge confirm ${p}`)
-        );
-        if (matchedChallenge) {
-          stopGateVoiceListener();
-          executeQueuedCommand(secYesBtn, "Yes, Proceed");
-        } else if (transcript.includes("bridge harden") || transcript.includes("alter to more secure")) {
-          stopGateVoiceListener();
-          secHardenBtn.click();
-        } else if (transcript.includes("bridge cancel") || transcript.includes("bridge no")) {
-          stopGateVoiceListener();
-          secNoBtn.click();
-        }
-      } else {
-        // Standard step mode
-        if (transcript.includes("bridge execute") || transcript.includes("bridge run")) {
-          stopGateVoiceListener();
-          executeQueuedCommand(runBtn, "Run");
-        } else if (transcript.includes("bridge hold") || transcript.includes("bridge discuss")) {
-          stopGateVoiceListener();
-          holdBtn.click();
-        } else if (transcript.includes("bridge skip")) {
-          stopGateVoiceListener();
-          skipBtn.click();
-        }
-      }
-    };
-
-    gateRecognition.onerror = () => {
-      voiceHeardStatus.textContent = "Gate mic idle (click buttons or Hold / Discuss to speak).";
-    };
-
-    gateRecognition.onend = () => {
-      // Keep listening while the gate card remains open
-      if (pendingCommand && gateCard.style.display !== "none") {
-        try {
-          gateRecognition.start();
-        } catch (_) {}
-      }
-    };
-
+  async function executeBridgeCommand(cmd) {
     try {
-      gateRecognition.start();
-    } catch (_) {}
-  }
-
-  function speakGatePrompt(textToSpeak) {
-    if (!("speechSynthesis" in window)) {
-      startGateVoiceListener();
-      return;
-    }
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(textToSpeak);
-    utter.rate = 1.05;
-    utter.onend = () => startGateVoiceListener();
-    utter.onerror = () => startGateVoiceListener();
-    window.speechSynthesis.speak(utter);
-  }
-
-  // --- 4. Voice Loop Helpers ---
-  function togglePause(forceState) {
-    autoListenPaused = typeof forceState === "boolean" ? forceState : !autoListenPaused;
-    statusBadge.textContent = autoListenPaused ? "Mic Loop: Paused" : "Mic Loop: Active";
-    statusBadge.style.color = autoListenPaused ? "#fdd663" : "#8ab4f8";
-    pauseBtn.textContent = autoListenPaused ? "Resume (Alt+Space)" : "Pause (Alt+Space)";
-  }
-
-  function clickMicButton() {
-    if (autoListenPaused) return;
-    const micBtn = document.querySelector(
-      'button[aria-label*="Microphone"], button[aria-label*="Use microphone"]'
-    );
-    if (micBtn && !micBtn.disabled) micBtn.click();
-  }
-
-  function stopSpeakingOrMic() {
-    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-    stopGateVoiceListener();
-    const stopSpeak = document.querySelector(
-      'button[aria-label*="Stop"], button[aria-label*="Interrupt"]'
-    );
-    if (stopSpeak) stopSpeak.click();
-    togglePause(true);
-  }
-
-  pauseBtn.addEventListener("click", () => togglePause());
-  stopBtn.addEventListener("click", () => stopSpeakingOrMic());
-
-  window.addEventListener("keydown", (e) => {
-    if (e.altKey && e.code === "Space") {
-      e.preventDefault();
-      togglePause();
-    } else if (e.key === "Escape") {
-      stopSpeakingOrMic();
-    }
-  });
-
-  // --- 5. Chat Injection Helper ---
-  function submitResultToGemini(text) {
-    const inputBox = document.querySelector(
-      'div[contenteditable="true"][role="textbox"], textarea'
-    );
-    if (!inputBox) return;
-
-    inputBox.focus();
-    document.execCommand("insertText", false, text);
-
-    setTimeout(() => {
-      const sendBtn = document.querySelector(
-        'button[aria-label*="Send"], button[data-testid="send-button"]'
-      );
-      if (sendBtn && !sendBtn.disabled) sendBtn.click();
-    }, 250);
-  }
-
-  // --- 6. Shared Execution Routine ---
-  async function executeQueuedCommand(triggerBtn, idleLabel) {
-    const commandToRun = cmdEditor.value.trim();
-    if (!commandToRun) return;
-
-    stopGateVoiceListener();
-    triggerBtn.textContent = "Running...";
-    triggerBtn.disabled = true;
-
-    try {
-      const res = await fetch(BRIDGE_URL, {
+      const res = await fetch(`${BRIDGE_URL}/exec`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ command: commandToRun }),
+        body: JSON.stringify({ command: cmd })
       });
       const data = await res.json();
-      gateCard.style.display = "none";
-      pendingCommand = null;
-      activeSecurityChallenge = null;
-
-      const execStamp = data.executed_at_pst || getPacificTimestamp24();
-      const feedback =
-        `[PTY Exit ${data.exit_code}${data.timed_out ? " - TIMED OUT" : ""} | ${execStamp}]\n` +
-        "```text\n" +
-        (data.output || "(no output)") +
-        "\n```";
-
-      submitResultToGemini(feedback);
-    } catch (err) {
-      contextSummary.textContent =
-        "Bridge unreachable on 127.0.0.1:8765. Start ~/gemini-terminal-bridge/bridge.py and retry.";
-    } finally {
-      triggerBtn.textContent = idleLabel;
-      triggerBtn.disabled = false;
-    }
-  }
-
-  runBtn.addEventListener("click", () => executeQueuedCommand(runBtn, "Run"));
-
-  holdBtn.addEventListener("click", () => {
-    stopGateVoiceListener();
-    stepHeader.textContent = `HELD FOR DISCUSSION [${getPacificTimestamp24()}] — SPEAK OR EDIT`;
-    togglePause(false);
-    clickMicButton();
-  });
-
-  skipBtn.addEventListener("click", () => {
-    stopGateVoiceListener();
-    gateCard.style.display = "none";
-    pendingCommand = null;
-    activeSecurityChallenge = null;
-    submitResultToGemini(`[PTY Step Skipped by User | ${getPacificTimestamp24()}]`);
-  });
-
-  secYesBtn.addEventListener("click", () => executeQueuedCommand(secYesBtn, "Yes, Proceed"));
-
-  secNoBtn.addEventListener("click", () => {
-    stopGateVoiceListener();
-    gateCard.style.display = "none";
-    pendingCommand = null;
-    activeSecurityChallenge = null;
-    submitResultToGemini(
-      `[PTY Step Cancelled by User due to Security Hazard Warning | Flagged: ${pendingTimestampPST} | Cancelled: ${getPacificTimestamp24()}]`
-    );
-  });
-
-  secHardenBtn.addEventListener("click", () => {
-    stopGateVoiceListener();
-    const rejectedCmd = cmdEditor.value.trim();
-    const actionStamp = getPacificTimestamp24();
-    gateCard.style.display = "none";
-    pendingCommand = null;
-    activeSecurityChallenge = null;
-    submitResultToGemini(
-      `[Security Hardening Requested | Flagged: ${pendingTimestampPST} | Requested: ${actionStamp}] ` +
-      `The previous command triggered a severe security warning ("${securityText.textContent}"). ` +
-      `Please rewrite this step to achieve the exact same net goal (${pendingSummary}) using a safer, least-privilege approach:\n` +
-      "```bash\n" + rejectedCmd + "\n```"
-    );
-  });
-
-  // --- 7. Observer: Detect Finished Responses, Re-arm Mic, and Surface `exec` Blocks ---
-  function inspectLatestTurn() {
-    const stopGeneratingBtn = document.querySelector('button[aria-label*="Stop generating"]');
-    const isSpeakingNow = Boolean(
-      document.querySelector('button[aria-label*="Stop response"], button[aria-label*="Pause"]')
-    );
-
-    if (wasSpeaking && !isSpeakingNow && !stopGeneratingBtn && !pendingCommand) {
-      setTimeout(clickMicButton, 450);
-    }
-    wasSpeaking = isSpeakingNow;
-
-    if (stopGeneratingBtn) return;
-
-    const codeBlocks = document.querySelectorAll("pre code");
-    if (!codeBlocks.length) return;
-
-    const latestCode = codeBlocks[codeBlocks.length - 1];
-    const className = latestCode.className || "";
-    if (!className.includes("language-exec")) return;
-
-    const rawText = latestCode.innerText.trim();
-    if (!rawText || rawText === lastHandledBlockHash) return;
-    lastHandledBlockHash = rawText;
-
-    const lines = rawText.split("\n");
-    let stepTitle = "Pending Terminal Step";
-    let explicitSecurityNote = "";
-    let explicitTimestamp = "";
-    const summaryLines = [];
-    const cmdLines = [];
-
-    for (const line of lines) {
-      if (line.startsWith("# STEP:")) {
-        stepTitle = line.replace("# STEP:", "").trim();
-      } else if (line.startsWith("# WHY:")) {
-        summaryLines.push(line.replace("# WHY:", "").trim());
-      } else if (line.startsWith("# TIMESTAMP:")) {
-        explicitTimestamp = line.replace("# TIMESTAMP:", "").trim();
-      } else if (line.startsWith("# SECURITY:")) {
-        explicitSecurityNote = line.replace("# SECURITY:", "").trim();
-      } else {
-        cmdLines.push(line);
+      const output = data.output || data.error || "(No output)";
+      const box = getComposerElement();
+      if (box) {
+        box.focus();
+        const formatted = `[Terminal Output @ ${getPstTimestamp()}]\n\`\`\`text\n${output}\n\`\`\``;
+        if (box.tagName === "TEXTAREA") {
+          box.value = formatted;
+        } else {
+          box.innerText = formatted;
+        }
+        box.dispatchEvent(new Event("input", { bubbles: true }));
       }
-    }
-
-    pendingTimestampPST = explicitTimestamp || getPacificTimestamp24();
-    pendingCommand = cmdLines.join("\n").trim();
-    pendingSummary =
-      summaryLines.slice(0, 3).join(" ") ||
-      "Executes the queued shell commands in your local bash session and returns the output.";
-
-    stepHeader.textContent = `${stepTitle}  •  ${pendingTimestampPST}`;
-    contextSummary.textContent = pendingSummary;
-    cmdEditor.value = pendingCommand;
-
-    const hazardReason = detectSecurityHazard(pendingCommand, explicitSecurityNote);
-    if (hazardReason) {
-      activeSecurityChallenge = generatePhoneticChallenge();
-      gateCard.style.borderColor = "#ea4335";
-      securityTimestamp.textContent = `FLAGGED AT: ${pendingTimestampPST}`;
-      securityText.textContent = `SEVERE SECURITY HAZARD: ${hazardReason}`;
-      securityBanner.style.display = "flex";
-      standardBtnRow.style.display = "none";
-
-      renderVoiceCuePills([
-        { phrase: `Bridge Confirm ${activeSecurityChallenge.display}`, bg: "#5c2b29", fg: "#fad2cf", border: "#f28b82" },
-        { phrase: "Bridge Harden", bg: "#174ea6", fg: "#d2e3fc", border: "#8ab4f8" },
-        { phrase: "Bridge Cancel", bg: "#282a36", fg: "#e8eaed", border: "#5f6368" },
-      ]);
-
-      gateCard.style.display = "flex";
-      togglePause(true);
-      speakGatePrompt(
-        `Severe security hazard. ${hazardReason} Say Bridge Confirm ${activeSecurityChallenge.display}, Bridge Harden, or Bridge Cancel.`
-      );
-    } else {
-      activeSecurityChallenge = null;
-      gateCard.style.borderColor = "#8ab4f8";
-      securityBanner.style.display = "none";
-      standardBtnRow.style.display = "flex";
-
-      renderVoiceCuePills([
-        { phrase: "Bridge Execute", bg: "#134e2a", fg: "#ceead6", border: "#81c995" },
-        { phrase: "Bridge Hold", bg: "#5c4813", fg: "#feefc3", border: "#fdd663" },
-        { phrase: "Bridge Skip", bg: "#282a36", fg: "#e8eaed", border: "#5f6368" },
-      ]);
-
-      gateCard.style.display = "flex";
-      togglePause(true);
-      speakGatePrompt(`${pendingSummary} Say Bridge Execute, Bridge Hold, or Bridge Skip.`);
+    } catch (err) {
+      console.error("[Gemini Bridge] Execution failed:", err);
     }
   }
 
-  const observer = new MutationObserver(() => inspectLatestTurn());
-  observer.observe(document.body, { childList: true, subtree: true });
+  // --- Keyboard Shortcuts ---
+  document.addEventListener("keydown", (e) => {
+    if (e.altKey && e.code === "Space") {
+      e.preventDefault();
+      togglePlayPause();
+    } else if (e.key === "Escape") {
+      stopAllAudioAndMic();
+    }
+  });
+
+  // --- Boot & Throttled Polling (Observer-free to prevent Chrome freeze) ---
+  createControlBar();
+  checkBridgeHealth();
+  setInterval(checkBridgeHealth, 5000);
+
+  let isEvaluating = false;
+  setInterval(() => {
+    if (isEvaluating || document.hidden) return;
+    isEvaluating = true;
+    try {
+      const generating = isGenerating();
+      if (generating) {
+        wasGenerating = true;
+        clearTimeout(settleTimer);
+        clearTimeout(micRearmTimer);
+        clearTimeout(ttsFallbackTimer);
+        clearTimeout(autoSendTimer);
+      } else if (wasGenerating) {
+        scheduleStableCheck();
+      }
+      evaluateTtsAndRearmMic();
+      evaluateVoiceAutoSend();
+    } catch (err) {
+      console.warn("[Gemini Auto-Listen] Loop error:", err);
+    } finally {
+      isEvaluating = false;
+    }
+  }, 600);
+
+  console.log(`[Gemini Auto-Listen v${VERSION}] Ready (observer-free).`);
 })();

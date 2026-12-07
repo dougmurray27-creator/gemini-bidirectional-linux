@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini Auto-Listen",
+  "version": "9.5",
+  "description": "Automatically reads Gemini responses aloud and bridges local PTY commands.",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "http://127.0.0.1:8765/*",
+    "http://localhost:8765/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
